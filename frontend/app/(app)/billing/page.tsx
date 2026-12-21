@@ -5,6 +5,7 @@ import { Copy, FileText, Link2, MessageCircle, Pencil, UserPlus, X } from "lucid
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/app-shell";
+import { PlanSkeleton } from "@/components/skeletons";
 import {
   Badge,
   Button,
@@ -32,7 +33,7 @@ const COSTS: [string, string][] = [
   ["Area edit, per colour", "2"],
   ["Watermark or text removal", "1"],
   ["Resize with AI fill", "2"],
-  ["Thickness, gap fill, mirror, smooth, colour layers, exports", "Free"],
+  ["Thickness, gap fill, mirror, smooth, exports", "Free"],
 ];
 
 const TOP_UPS = [100, 250, 500, 1000];
@@ -79,7 +80,12 @@ export default function BillingPage() {
 
           <Card className="p-5">
             {!b ? (
-              <Skeleton className="h-40" />
+              <div className="space-y-4" aria-hidden>
+                <Skeleton className="h-4 w-24" />
+                <Skeleton className="h-12 w-28" />
+                <Skeleton className="h-2" />
+                <Skeleton className="h-9 w-40" />
+              </div>
             ) : (
               <>
                 <div className="flex items-start justify-between">
@@ -140,6 +146,7 @@ export default function BillingPage() {
             />
           </div>
           <div className="grid gap-4 md:grid-cols-3">
+            {plans.isLoading && [0, 1, 2].map((i) => <PlanSkeleton key={i} />)}
             {(plans.data ?? []).map((p) => {
               const current = b?.plan.id === p.id;
               const price = period === "monthly" ? p.price_month_inr : p.price_year_inr;
@@ -228,6 +235,16 @@ function Profile() {
     onError: (e) => toast.error(e.message),
   });
   const m = me.data;
+  if (me.isLoading)
+    return (
+      <Card className="flex items-center gap-4 p-5">
+        <Skeleton className="h-12 w-12 shrink-0 rounded-full" />
+        <div className="flex-1 space-y-2">
+          <Skeleton className="h-4 w-36" />
+          <Skeleton className="h-3.5 w-52 max-w-full" />
+        </div>
+      </Card>
+    );
   return (
     <Card className="flex items-center gap-4 p-5">
       <span className="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-accent-soft font-semibold text-accent-ink">
@@ -466,7 +483,9 @@ function RecentUsage() {
     <Card className="p-5">
       <h2 className="mb-3 font-semibold">Recent usage</h2>
       {usage.isLoading ? (
-        <Skeleton className="h-24" />
+        <div className="space-y-2.5" aria-hidden>
+          {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-5" />)}
+        </div>
       ) : usage.data?.length ? (
         <div className="overflow-x-auto">
           <table className="w-full min-w-[420px] text-sm">

@@ -39,6 +39,7 @@ import threading
 import time
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict, deque
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -245,9 +246,17 @@ def _data_url(rgb, max_w=1600, fmt=".png"):
         return None
     if rgb.shape[1] > max_w:
         f = max_w / rgb.shape[1]
-        rgb = cv2.resize(rgb, (max_w, int(rgb.shape[0] * f)), interpolation=cv2.INTER_AREA)
+        size = (max_w, int(rgb.shape[0] * f))
+        if rgb.ndim == 3 and rgb.shape[2] == 4:      # weighted by alpha: no dark rim from the transparent pixels
+            a = rgb[..., 3:].astype(np.float32) / 255
+            small = cv2.resize(np.dstack([rgb[..., :3] * a, a]), size, interpolation=cv2.INTER_AREA)
+            rgb = np.dstack([small[..., :3] / np.maximum(small[..., 3:], 1e-6), small[..., 3:] * 255])
+            rgb = (np.clip(rgb, 0, 255) + 0.5).astype(np.uint8)
+        else:
+            rgb = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
     params = [cv2.IMWRITE_JPEG_QUALITY, 85] if fmt == ".jpg" else []
-    ok, buf = cv2.imencode(fmt, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), params)
+    code = cv2.COLOR_RGBA2BGRA if rgb.ndim == 3 and rgb.shape[2] == 4 else cv2.COLOR_RGB2BGR
+    ok, buf = cv2.imencode(fmt, cv2.cvtColor(rgb, code), params)
     mime = "image/jpeg" if fmt == ".jpg" else "image/png"
     return f"data:{mime};base64," + base64.b64encode(buf.tobytes()).decode("ascii")
 
@@ -346,6 +355,7 @@ async def _unexpected(request, exc):
 @app.get("/api/health", tags=["Health"])
 def health():
     return {"ok": True, "ai": ai.available(), "ai_status": ai.status(), "perfect": perfect.available(),
+            "layers": perfect.available() or layer_pipeline.without_key(),
             "defaults": asdict(Settings())}
 
 
@@ -586,15 +596,48 @@ def _photo(path):
         raise HTTPException(404, "This picture has expired. Please upload it again.")
 
 
-def _ai_json(entry, hidden=()):
-    """The AI layers state for the website: the plan, the runs used and, when made, a preview and the layer list."""
+def _ai_pictures(layers, mirror, hidden=()):
+    """The previews of a layer stack (layer 0 is the background). image: all of it, see-through where the background
+    is hidden. borders: only the outlines on white (this one is saved as the result). borders_view: the same for the
+    screen, see-through and with the background-coloured areas inside the design, so white ones can be seen."""
+    off = set(hidden)
+    return {"image": _data_url(layer_pipeline.composite(layers, mirror, off, transparent=0 in off)),
+            "borders": _data_url(layer_pipeline.composite(layers, mirror, off | layer_pipeline.fills(layers))),
+            "borders_view": _data_url(layer_pipeline.composite(layers, mirror, off | {0}, transparent=True))}
+
+
+def _layer_picture(rgba, mirror, max_w=1600):
+    """One layer as a small see-through PNG. The browser lays these on each other and hides or shows them itself."""
+    rgba = layer_pipeline._full_width(rgba, mirror)
+    on = rgba[..., 3] > 0
+    if rgba.shape[1] > max_w and on.any():
+        px = rgba[on][:, :3]
+        if (px == px[0]).all():                       # one colour, as every colour layer: only the alpha is shrunk
+            size = (max_w, int(rgba.shape[0] * max_w / rgba.shape[1]))
+            small = np.empty((size[1], size[0], 4), np.uint8)
+            small[..., :3] = px[0]
+            small[..., 3] = cv2.resize(rgba[..., 3], size, interpolation=cv2.INTER_AREA)
+            rgba = small
+    return _data_url(rgba, max_w)
+
+
+def _layer_pictures(layers, mirror):
+    with ThreadPoolExecutor(4) as pool:
+        return list(pool.map(lambda layer: _layer_picture(layer[1], mirror), layers))
+
+
+def _ai_json(entry, hidden=(), stack=False):
+    """The AI layers state for the website: the plan, the runs used and, when made, a preview and the layer list.
+    stack: leave out the pictures of the whole stack, the website puts it together from the layers' own pictures."""
     out = {"plan": entry.ai_plan, "runs": _ai_runs(entry), "made": entry.ai_layers is not None}
     ai = entry.ai_layers
     if ai:
-        out["image"] = _data_url(layer_pipeline.composite(ai["layers"], ai["plan"]["mirror"], set(hidden)))
-        out["layers"] = [{"id": i, "name": name} for i, (name, _) in enumerate(ai["layers"])]
-        out["drawing"] = ai.get("drawing")          # the AI's clean flat-colour copy of the design
-        out["borders"] = ai.get("borders")          # all the border layers together, in one picture
+        if not stack:
+            out.update(_ai_pictures(ai["layers"], ai["plan"]["mirror"], hidden))
+        out["layers"] = [{"id": i, "name": name, "color": ai["colours"][i], "picture": ai["pictures"][i]}
+                         for i, (name, _) in enumerate(ai["layers"])]
+        out["drawing"] = ai.get("drawing")          # the outlines of the whole design as one picture
+        out["found"] = ai.get("found")              # % of the photo's visible edges that were found (None: not measured)
     return out
 
 
@@ -622,18 +665,23 @@ def ai_analyse(sid: str, body: AnalyseIn, authorization: Optional[str] = Header(
     _require_token(authorization)
     entry = _get(sid)
     photo = _photo(entry.sess.path)              # before anything is counted
-    stamp = _take_chat_slot(entry)
+    local = layer_pipeline.without_key()          # no OpenAI key: checked here, free, nothing is counted
+    stamp = None if local else _take_chat_slot(entry)
     try:
-        analysis, meta = layer_pipeline.analyse_image(photo, body.machine)
+        analysis, meta = (layer_pipeline.local_analysis(photo), None) if local else \
+            layer_pipeline.analyse_image(photo, body.machine)
     except layer_pipeline.PipelineError as e:
-        with entry.lock:
-            entry.chat_calls -= 1                 # nothing was answered, so the slot is given back
-        _release(_chat_times, stamp)
+        if not local:
+            with entry.lock:
+                entry.chat_calls -= 1             # nothing was answered, so the slot is given back
+            _release(_chat_times, stamp)
         raise HTTPException(502, str(e))
     plan = {**analysis, "machine": body.machine, "model": layer_pipeline.pick_model(analysis)}
-    _log_usage(sid, "ai-analyse", {**meta, "kind": "chat", "analysis": {
-        "machine": body.machine, "image_type": analysis["image_type"], "is_complete": analysis["is_complete"],
-        "is_symmetric": analysis["is_symmetric"], "layers": [x["name"] for x in analysis["layers"]]}})
+    plan["ai_picture"] = layer_pipeline.uses_ai_picture(plan)      # False: the layers are made without a paid image call
+    if meta:
+        _log_usage(sid, "ai-analyse", {**meta, "kind": "chat", "analysis": {
+            "machine": body.machine, "image_type": analysis["image_type"], "is_complete": analysis["is_complete"],
+            "is_symmetric": analysis["is_symmetric"], "layers": [x["name"] for x in analysis["layers"]]}})
     with entry.lock:
         entry.ai_plan = plan
     return _ai_json(entry)
@@ -641,9 +689,9 @@ def ai_analyse(sid: str, body: AnalyseIn, authorization: Optional[str] = Header(
 
 @app.post("/api/sessions/{sid}/ai-layers", tags=["Image: AI layers"])
 def make_ai_layers(sid: str, authorization: Optional[str] = Header(None)):
-    """AI layers, steps 2 to 3: ONE image call makes a clean flat-colour copy of the design (with the model chosen
-    for the plan), and a thin closed border is drawn around every colour area of it, one layer per colour, so the
-    layers sit on each other pixel for pixel. It counts once in the hourly image limit; the runs per photo are
+    """AI layers, steps 2 to 3: a thin closed border around every colour area of the design, one layer per colour, so
+    the layers sit on each other pixel for pixel. A colour design is made from the photo itself, without an image
+    call; a line design (or AI_LAYERS_METHOD=ai) is ONE image call and counts once in the hourly image limit. The runs per photo are
     limited (AI_LAYERS_MAX_RUNS_PER_SESSION). Needs API_TOKEN (if set)."""
     _require_token(authorization)
     entry = _get(sid)
@@ -661,26 +709,30 @@ def make_ai_layers(sid: str, authorization: Optional[str] = Header(None)):
         with entry.lock:
             entry.ai_runs -= 1                    # nothing was tried: the run is not counted
         raise
-    stamp = _reserve_hourly()                    # ONE image call for all the layers
-    if stamp is None:
+    paid = layer_pipeline.uses_ai_picture(plan)
+    stamp = _reserve_hourly() if paid else None  # ONE image call for all the layers, or none
+    if paid and stamp is None:
         with entry.lock:
             entry.ai_runs -= 1
         raise HTTPException(429, "The AI layers have been used too often in the last hour. Please try again later.")
     try:
         made = layer_pipeline.generate_all(photo, plan)
     except layer_pipeline.PipelineError as e:
-        _release_hourly(stamp)                    # nothing was made: not paid, the run is not counted
+        if paid:
+            _release_hourly(stamp)                # nothing was made: not paid, the run is not counted
         with entry.lock:
             entry.ai_runs -= 1
         raise HTTPException(502, str(e))
     except Exception:
         log.exception("AI layers failed")
-        _release_hourly(stamp)
+        if paid:
+            _release_hourly(stamp)
         with entry.lock:
             entry.ai_runs -= 1
         raise HTTPException(500, "Something went wrong while making the layers. Please try again.")
-    _log_usage(sid, "ai-layers", {**made["meta"], "layer": ", ".join(n for n, _ in made["layers"]),
-                                  "prompt": made["prompt"]})
+    if made["meta"]:
+        _log_usage(sid, "ai-layers", {**made["meta"], "layer": ", ".join(n for n, _ in made["layers"]),
+                                      "prompt": made["prompt"]})
     with entry.lock:
         if not entry.folder.exists():              # the photo expired while the call was running
             raise HTTPException(404, "This picture has expired. Please upload it again.")
@@ -689,20 +741,22 @@ def make_ai_layers(sid: str, authorization: Optional[str] = Header(None)):
         entry.ai_layers = {
             "plan": plan,
             "layers": [bg] + list(made["layers"]),
+            "colours": [_layer_colour(name, rgba, plan) for name, rgba in [bg] + list(made["layers"])],
+            "pictures": _layer_pictures([bg] + list(made["layers"]), plan["mirror"]),
+            "found": made["found"],
             "drawing": _data_url(layer_pipeline.composite([("AI outline", made["copy"])], plan["mirror"])),
-            "borders": _data_url(layer_pipeline.composite(list(made["layers"]), plan["mirror"])),  # one picture
         }
     return _ai_json(entry)
 
 
 @app.get("/api/sessions/{sid}/ai-layers", tags=["Image: AI layers"])
-def get_ai_layers(sid: str, hidden: str = ""):
+def get_ai_layers(sid: str, hidden: str = "", stack: bool = False):
     """The AI layers state (free): the plan and, when made, a preview with the layers listed in `hidden`
     (comma-separated numbers) left out."""
     entry = _get(sid)
     off = {int(x) for x in hidden.split(",") if x.strip().isdigit()}
     with entry.lock:
-        return _ai_json(entry, off)
+        return _ai_json(entry, off, stack)
 
 
 class SaveLayersIn(BaseModel):
@@ -755,10 +809,8 @@ def save_ai_layers(sid: str, body: SaveLayersIn, cur: Current = Depends(current)
     return {"ok": True, "layers": len(files)}
 
 
-@app.get("/api/versions/{version_id}/layers.psd", tags=["Image: AI layers"])
-def saved_layers_psd(version_id: str, cur: Current = Depends(current), db: DbSession = Depends(get_db)):
-    """One PSD from a saved version's layers (no AI call, no image session needed): a white Background, the
-    design's raw photo as a hidden layer, then the layers bottom to top."""
+def _saved_layers(db, cur, version_id):
+    """The layers kept with a saved version: (its row, [(name, rgba)] bottom to top, [colour of every layer])."""
     v = get_owned(db, DesignVersion, version_id, cur.account_id, "image")
     rows = list(db.scalars(select(VersionLayer).where(VersionLayer.version_id == v.id,
                                                       VersionLayer.mask_key.is_not(None))
@@ -771,6 +823,50 @@ def saved_layers_psd(version_id: str, cur: Current = Depends(current), db: DbSes
         if img is None or img.ndim != 3 or img.shape[2] != 4:
             raise HTTPException(500, f"The saved layer '{r.name}' could not be read.")
         pages.append((r.name, cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)))
+    return v, pages, [r.color for r in rows]
+
+
+@app.get("/api/versions/{version_id}/ai-layers", tags=["Image: AI layers"])
+def saved_ai_layers(version_id: str, hidden: str = "", stack: bool = False, cur: Current = Depends(current),
+                    db: DbSession = Depends(get_db)):
+    """The layers of a saved version in the same form as GET /api/sessions/{id}/ai-layers, so a design opened again
+    shows what was made before (no image session needed, nothing is made again). The plan is not kept: null."""
+    _, pages, colours = _saved_layers(db, cur, version_id)
+    off = {int(x) for x in hidden.split(",") if x.strip().isdigit()}
+    h, w = pages[0][1].shape[:2]
+    drawing = np.zeros((h, w, 4), np.uint8)                              # all the outlines in black
+    solid = layer_pipeline.fills(pages)
+    for i, (_, rgba) in enumerate(pages):
+        if i in solid:
+            continue
+        np.maximum(drawing[..., 3], rgba[..., 3], out=drawing[..., 3])
+    return {"plan": None, "runs": {"used": 0, "limit": _env_int("AI_LAYERS_MAX_RUNS_PER_SESSION", 2)}, "made": True,
+            "version": version_id, "found": None,
+            **({} if stack else _ai_pictures(pages, False, off)),
+            "drawing": _data_url(layer_pipeline.composite([("AI outline", drawing)], False)),
+            "layers": [{"id": i, "name": name, "color": colours[i], "picture": picture}
+                       for i, ((name, _), picture) in enumerate(zip(pages, _layer_pictures(pages, False)))]}
+
+
+@app.get("/api/versions/{version_id}/layers.svg", tags=["Image: AI layers"])
+def saved_layers_svg(version_id: str, cur: Current = Depends(current), db: DbSession = Depends(get_db)):
+    """One SVG from a saved version's layers (no AI call, no image session needed)."""
+    v, pages, colours = _saved_layers(db, cur, version_id)
+    out = Path(tempfile.mkdtemp(prefix="layers_svg_"))
+    path = out / f"{re.sub(r'[^A-Za-z0-9_-]+', '_', v.label or 'ai_layers').strip('_') or 'ai_layers'}.svg"
+    try:
+        layer_pipeline.export_svg(path, pages, False, colours[0] if pages[0][0] == "Background colour" else "#ffffff")
+    except layer_pipeline.PipelineError as e:
+        raise HTTPException(400, str(e))
+    return FileResponse(path, filename=path.name, media_type="image/svg+xml",
+                        background=BackgroundTask(shutil.rmtree, out, ignore_errors=True))
+
+
+@app.get("/api/versions/{version_id}/layers.psd", tags=["Image: AI layers"])
+def saved_layers_psd(version_id: str, cur: Current = Depends(current), db: DbSession = Depends(get_db)):
+    """One PSD from a saved version's layers (no AI call, no image session needed): a white Background, the
+    design's raw photo as a hidden layer, then the layers bottom to top."""
+    v, pages, _ = _saved_layers(db, cur, version_id)
     raw = db.scalar(select(DesignVersion).where(DesignVersion.design_id == v.design_id, DesignVersion.kind == "raw",
                                                 DesignVersion.created_at <= v.created_at)
                     .order_by(DesignVersion.created_at.desc()))

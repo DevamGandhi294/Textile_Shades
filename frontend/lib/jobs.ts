@@ -17,7 +17,7 @@ const LABELS: Record<string, string> = {
   "edit-flip": "Making the new version",
   "edit-size": "Making the new version",
   analyse: "Checking the design",
-  make: "Making the AI layers",
+  make: "Making the colour layers",
   psd: "Preparing the PSD",
   svg: "Preparing the SVG",
 };

@@ -5,13 +5,14 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 import { ChatListItem, MessageBubble } from "@/components/chat-list";
-import { Empty, ErrorBox, Input, Select, Skeleton, buttonVariants } from "@/components/ui/primitives";
+import { ChatsPageSkeleton, ChatSkeleton, RowsSkeleton } from "@/components/skeletons";
+import { Empty, ErrorBox, Input, Select, buttonVariants } from "@/components/ui/primitives";
 import { useAiContext, useChat, useChats, useDesign, useParties, useParty } from "@/lib/queries";
 import { cn, longDate } from "@/lib/utils";
 
 export default function ChatsPage() {
   return (
-    <Suspense>
+    <Suspense fallback={<ChatsPageSkeleton />}>
       <ChatsView />
     </Suspense>
   );
@@ -58,7 +59,7 @@ function ChatsView() {
           </div>
         </div>
         <div className="max-h-[50vh] flex-1 divide-y divide-line overflow-y-auto lg:max-h-none">
-          {chats.isLoading && <Skeleton className="mx-4 h-16" />}
+          {chats.isLoading && <RowsSkeleton lines={2} />}
           {chats.error && <div className="px-4"><ErrorBox error={chats.error} /></div>}
           {chats.data?.map((c) => <ChatListItem key={c.id} chat={c} href={link(c.id)} active={c.id === chatId} />)}
           {chats.data?.length === 0 && <p className="px-4 py-6 text-sm text-muted">No chats found.</p>}
@@ -66,9 +67,11 @@ function ChatsView() {
       </section>
 
       {chatId ? <OpenChat chatId={chatId} backHref={partyId ? `/chats?party=${partyId}` : "/chats"} /> : (
-        <div className="flex-1 p-6">
-          {!chats.isLoading && <Empty title="No chat selected">Chats are made in the workspace when you ask for a change.</Empty>}
-        </div>
+        chats.isLoading ? <ChatSkeleton /> : (
+          <div className="flex-1 p-6">
+            <Empty title="No chat selected">Chats are made in the workspace when you ask for a change.</Empty>
+          </div>
+        )
       )}
     </div>
   );
@@ -80,7 +83,7 @@ function OpenChat({ chatId, backHref }: { chatId: string; backHref: string }) {
   const party = useParty(chat.data?.party_id);
   const ctx = useAiContext(chatId);
 
-  if (chat.isLoading) return <div className="flex-1 p-6"><Skeleton className="h-64" /></div>;
+  if (chat.isLoading) return <ChatSkeleton />;
   if (chat.error) return <div className="flex-1 p-6"><ErrorBox error={chat.error} /></div>;
   const c = chat.data!;
   const versionsMade = c.messages.filter((m) => m.attachment_version_id).length;

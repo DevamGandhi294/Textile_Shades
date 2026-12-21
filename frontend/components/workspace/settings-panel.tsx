@@ -73,7 +73,6 @@ export function SettingsPanel({
   onPendingChange,
   onApply,
   applying,
-  dirty,
   onPaidAction,
   paidBusy,
   onEdit,
@@ -87,7 +86,6 @@ export function SettingsPanel({
   onPendingChange: (p: PendingSettings) => void;
   onApply: () => void;
   applying: boolean;
-  dirty: boolean;
   onPaidAction: (action: "watermark") => void;
   paidBusy: string | null;
   /** Free edits of the result shown: "flip" = flips and mirror, "size" = width, height and fill. */
@@ -113,9 +111,6 @@ export function SettingsPanel({
           >
             <Scissors className="h-4 w-4" /> Remove watermark · {CREDIT_COST.watermark} credits
           </Button>
-          <p className="mt-1 text-[11px] text-muted">
-            The AI removes logos, numbers and text from the result shown, and changes nothing else. Makes a new version.
-          </p>
         </Section>
 
         <Section title="Resize and fill">
@@ -344,7 +339,6 @@ export function SettingsPanel({
         <Button variant="primary" className="w-full" onClick={onApply} loading={applying}>
           Apply settings
         </Button>
-        <p className="mt-1.5 text-center text-[11px] text-muted">{dirty ? "Free. Makes a new outline version." : "Settings are free to change."}</p>
       </div>
     </div>
   );

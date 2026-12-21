@@ -25,13 +25,8 @@ const AI: Item[] = [
   { fmt: "perfect", label: "AI outline (PNG)", hint: "Transparent, one layer" },
   { fmt: "perfect-psd", label: "AI outline + colour layers (PSD)", hint: "Photoshop" },
 ];
-const AI_LAYERS: Item = { fmt: "ai-layers-psd", label: "AI layers (PSD)", hint: "Outline layer per colour" };
-const AI_LAYERS_SVG: Item = { fmt: "ai-layers-svg", label: "AI layers (SVG)", hint: "Vector, a group per colour" };
-const LAYERS: Item[] = [
-  { fmt: "layers-psd", label: "Colour layers (PSD)", hint: "One layer per colour" },
-  { fmt: "layers-svg", label: "Colour layers (SVG)", hint: "One group per colour" },
-  { fmt: "layers-zip", label: "Colour layers (PNG zip)", hint: "One PNG per colour" },
-];
+const AI_LAYERS: Item = { fmt: "ai-layers-psd", label: "Colour layers (PSD)", hint: "Outline layer per colour" };
+const AI_LAYERS_SVG: Item = { fmt: "ai-layers-svg", label: "Colour layers (SVG)", hint: "Vector, a group per colour" };
 
 /**
  * Download ▾. Files are written by the backend from the live image session; without one
@@ -42,7 +37,6 @@ export function DownloadMenu({
   designId,
   formats,
   hasPerfect,
-  hasLayers,
   hasAiLayers,
   layersVersionId,
   fallbackImage,
@@ -54,9 +48,8 @@ export function DownloadMenu({
   designId: string;
   formats?: string[];
   hasPerfect?: boolean;
-  hasLayers?: boolean;
   hasAiLayers?: boolean;
-  /** A saved image with its layers: its PSD comes from storage, so it works after the image session ends. */
+  /** A saved image with its layers: its PSD and SVG come from storage, so they work after the image session ends. */
   layersVersionId?: string | null;
   fallbackImage?: string | null;
   fallbackName?: string;
@@ -66,10 +59,10 @@ export function DownloadMenu({
   const [busy, setBusy] = useState<string | null>(null);
 
   async function get(fmt: ExportFormat) {
-    if (fmt === "ai-layers-psd" && layersVersionId) {
+    if ((fmt === "ai-layers-psd" || fmt === "ai-layers-svg") && layersVersionId) {
       setBusy(fmt);
       try {
-        await outlineApi.savedLayersPsd(layersVersionId);
+        await (fmt === "ai-layers-psd" ? outlineApi.savedLayersPsd(layersVersionId) : outlineApi.savedLayersSvg(layersVersionId));
         await designsApi.recordExport(designId, fmt);
       } catch (e) {
         toast.error((e as Error).message);
@@ -126,8 +119,7 @@ export function DownloadMenu({
         <DropdownSeparator />
         {AI.map((i) => row(i, !!sid && !!hasPerfect))}
         {row(AI_LAYERS, !!layersVersionId || (!!sid && !!hasAiLayers))}
-        {row(AI_LAYERS_SVG, !!sid && !!hasAiLayers)}
-        {LAYERS.map((i) => row(i, !!sid && !!hasLayers))}
+        {row(AI_LAYERS_SVG, !!layersVersionId || (!!sid && !!hasAiLayers))}
         <DropdownSeparator />
         {row({ fmt: "zip", label: "Everything (ZIP)", hint: "All files" }, !!sid)}
         {fallbackImage && (

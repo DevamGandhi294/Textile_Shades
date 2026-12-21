@@ -1,24 +1,27 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { ImagePlus } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { NewDesignDialog } from "@/components/new-design-dialog";
-import { Button, Skeleton } from "@/components/ui/primitives";
-import { useDesigns } from "@/lib/queries";
+import { WorkspaceSkeleton } from "@/components/skeletons";
+import { Button } from "@/components/ui/primitives";
+import { keys, useDesigns } from "@/lib/queries";
 
-/** Opens the most recent design, or offers to start the first one. */
+/** Opens the design that was open last, else the most recent one, or offers to start the first one. */
 export default function WorkspaceIndex() {
   const router = useRouter();
   const designs = useDesigns();
   const [open, setOpen] = useState(false);
-  const first = designs.data?.[0];
+  const last = useQueryClient().getQueryData<string>(keys.lastDesign);
+  const first = last ?? designs.data?.[0]?.id;
 
   useEffect(() => {
-    if (first) router.replace(`/workspace/${first.id}`);
+    if (first) router.replace(`/workspace/${first}`);
   }, [first, router]);
 
-  if (designs.isLoading || first) return <div className="p-6"><Skeleton className="h-[70vh]" /></div>;
+  if (designs.isLoading || first) return <WorkspaceSkeleton />;
   return (
     <div className="grid min-h-[80vh] place-items-center p-6">
       <div className="max-w-md text-center">

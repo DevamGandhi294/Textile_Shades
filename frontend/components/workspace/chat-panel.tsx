@@ -3,7 +3,7 @@
 import { Plus, Send } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { MAX_CHAT_CHARS } from "@/lib/api/outline";
-import { CREDIT_COST, type Chat, type DesignVersion } from "@/lib/api/types";
+import { type Chat, type DesignVersion } from "@/lib/api/types";
 import { cn } from "@/lib/utils";
 import { MessageBubble } from "../chat-list";
 import { Button, Select, Textarea, Skeleton } from "../ui/primitives";
@@ -74,9 +74,8 @@ export function ChatPanel({
         )}
         {!loading && !chat?.messages.length && (
           <div className="rounded-xl bg-canvas p-4 text-sm text-muted">
-            <p className="font-medium text-ink">Ask for a change in your own words</p>
-            <p className="mt-1">“Clean this sketch, keep my lines close”, “make the lines thinner”, “close the small gaps”.</p>
-            <p className="mt-2">Leave the box empty and press Generate to redraw the whole design as clean line art.</p>
+            <p className="font-medium text-ink">What should change?</p>
+            <p className="mt-1">Type it here, like “make the lines thinner”. Leave it empty to redraw the whole design.</p>
           </div>
         )}
         {chat?.messages.map((m) => (
@@ -112,7 +111,7 @@ export function ChatPanel({
         />
         <div className="mt-2 flex items-center justify-between gap-2">
           <span className={cn("text-xs text-muted", text.length > MAX_CHAT_CHARS - 30 && "text-warn")}>
-            {disabled ? disabledReason : `About ${CREDIT_COST.final} credits · ${text.length}/${MAX_CHAT_CHARS}`}
+            {disabled ? disabledReason : text.length > MAX_CHAT_CHARS - 30 && `${text.length}/${MAX_CHAT_CHARS}`}
           </span>
           <Button variant="primary" onClick={send} loading={busy} disabled={disabled}>
             <Send className="h-4 w-4" /> Generate

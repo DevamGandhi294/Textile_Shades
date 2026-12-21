@@ -195,8 +195,9 @@ def image_size(data: bytes) -> Tuple[Optional[int], Optional[int]]:
 def make_thumb(data: bytes, max_side: int = 400) -> Optional[bytes]:
     """A small JPEG preview for lists and party pages. None for SVG or unreadable files."""
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
         with Image.open(io.BytesIO(data)) as im:
+            im = ImageOps.exif_transpose(im)              # a phone photo is kept as it is, with its turn mark
             im.thumbnail((max_side, max_side))
             if im.mode in ("RGBA", "LA", "P"):
                 im = im.convert("RGBA")

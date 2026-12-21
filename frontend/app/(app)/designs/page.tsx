@@ -5,7 +5,8 @@ import { useState } from "react";
 import { PageHeader } from "@/components/app-shell";
 import { DesignCard } from "@/components/design-card";
 import { NewDesignDialog } from "@/components/new-design-dialog";
-import { Button, Empty, ErrorBox, Input, Select, Skeleton } from "@/components/ui/primitives";
+import { DesignCardsSkeleton } from "@/components/skeletons";
+import { Button, Empty, ErrorBox, Input, Select } from "@/components/ui/primitives";
 import { useDesigns, useParties } from "@/lib/queries";
 
 export default function DesignsPage() {
@@ -44,7 +45,7 @@ export default function DesignsPage() {
         {designs.error && <ErrorBox error={designs.error} onRetry={() => designs.refetch()} />}
         {designs.isLoading ? (
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-            {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-56" />)}
+            <DesignCardsSkeleton count={8} />
           </div>
         ) : designs.data?.length ? (
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">

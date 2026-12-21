@@ -3,7 +3,9 @@
     Step 1  analyse_image   one call to the vision model (OPENAI_ANALYSIS_MODEL) that answers in JSON: colour or
                             line, complete or not, symmetric or not, the background colour and every colour layer
     Step 2  pick_model      a complete design goes to MODEL_COMPLETE, an incomplete one to MODEL_INCOMPLETE
-    Step 3  generate_all    a colour design: ONE image call traces the whole design as clean BLACK outlines on
+    Step 3  generate_all    a colour design (AI_LAYERS_METHOD=regions, the default): region_layers.py finds every shape
+                            in the photo itself and draws its border in its own colour. No image call, no cost.
+                            With AI_LAYERS_METHOD=ai, the older way: ONE image call traces the whole design as clean BLACK outlines on
                             white (the "AI outline"); colour_black_outlines.py then lays it on the photo (undoing
                             the AI's small drift), finds every closed shape between the lines, gives it the colour
                             of its inside in the photo and paints its border in that colour: one layer per colour.
@@ -37,6 +39,7 @@ MAX_LAYERS = int(os.environ.get("AI_LAYERS_MAX_LAYERS", "10"))                # 
 LINE_BORDER_COLOUR = "#1a1a1a"                                                 # the one border colour of a line design
 # Colours are compared in CIE Lab with lightness counted half: shading of one colour stays one colour, a different
 # hue (white beads next to blue petals) is a different colour.
+METHOD = os.environ.get("AI_LAYERS_METHOD", "regions").strip().lower()         # colour designs: "regions" or "ai"
 COLOUR_MATCH = 20.0         # a colour this close to a layer the analysis named joins that layer
 
 CHAT_API = "https://api.openai.com/v1/chat/completions"
@@ -219,11 +222,44 @@ def analyse_image(image, machine):
     return analysis, {"model": ANALYSIS_MODEL, "usage": data.get("usage")}
 
 
+def without_key():
+    """True if the design is checked here, without OpenAI: there is no key, and the method does not need one."""
+    return not perfect.available() and METHOD != "ai"
+
+
+def local_analysis(image):
+    """Step 1 without OpenAI: the same answer as analyse_image, from the colours found in the photo. The layers get
+    plain names ("Pink shapes"). A design without colours still needs the AI to trace it, so it raises PipelineError."""
+    import region_layers
+
+    size = canvas_size(image)                                    # as in step 3, so the same colours are found again
+    found, info = region_layers.colour_layers(cv2.resize(image, size, interpolation=cv2.INTER_CUBIC))
+    grey = all(np.hypot(*lab[1:]) < 12 for _, lab, _, _ in found)
+    bg = info["background"]
+    if grey and (bg is None or np.hypot(*bg[1:]) < 25):
+        raise PipelineError("This looks like a line or pencil design. The AI has to trace it: "
+                            "add OPENAI_API_KEY to backend/.env")
+    layers, seen = [], {}
+    for border, lab, _, _ in found:
+        name = f"{_colour_name(lab).capitalize()} shapes"
+        seen[name] = seen.get(name, 0) + 1
+        layers.append({"name": name if seen[name] == 1 else f"{name} {seen[name]}",
+                       "description": "Every area of this colour in the photo.",
+                       "fill_color": region_layers.hex_of(lab, deeper=False), "border_color": border})
+    return {"image_type": "color", "is_complete": True, "is_symmetric": False, "mirror": False,
+            "background_color": "#ffffff" if bg is None else region_layers.hex_of(bg, deeper=False), "layers": layers}
+
+
 # ----------------------------------------------------------------- step 2: model routing
 
 def pick_model(analysis):
     """A complete design is drawn by MODEL_COMPLETE, an incomplete one by MODEL_INCOMPLETE."""
     return MODEL_COMPLETE if analysis["is_complete"] else MODEL_INCOMPLETE
+
+
+def uses_ai_picture(plan):
+    """True if making the layers of this plan is a paid image call: a line design, or the older method."""
+    return plan["image_type"] != "color" or METHOD == "ai"
 
 
 # ----------------------------------------------------------------- step 3: one border picture per layer
@@ -375,6 +411,45 @@ def colour_outlines(photo, outline, analysis):
     background = _lab([analysis.get("background_color") or "#ffffff"])[0]
     found = colour_black_outlines.colour_layers(cv2.cvtColor(photo, cv2.COLOR_RGB2BGR),
                                                 cv2.cvtColor(outline, cv2.COLOR_RGB2BGR), background)
+    return _name_layers(found, analysis, cv2.COLOR_BGRA2RGBA)
+
+
+def region_outlines(photo, analysis):
+    """The photo (uint8 RGB) -> ([(name, rgba)], info): one layer per colour from the photo's own shapes
+    (region_layers.py), named like colour_outlines."""
+    import region_layers
+
+    background = _lab([analysis.get("background_color") or "#ffffff"])[0]
+    found, info = region_layers.colour_layers(photo, background)
+    return _name_layers(found, analysis), info
+
+
+BACKGROUND_NAME = "Background colour"
+INSIDE_NAME = " inside the design"                              # "White inside the design"
+
+
+def inside_layer(alpha, analysis):
+    """The background-coloured areas inside the design (white dots on a black shape) as one filled layer, so they are
+    not lost when the background is hidden or removed: (name, rgba)."""
+    colour = analysis.get("background_color") or "#ffffff"
+    rgba = np.empty((*alpha.shape, 4), np.uint8)
+    rgba[..., :3] = _rgb(colour)
+    rgba[..., 3] = alpha
+    return _colour_name(_lab([colour])[0]).capitalize() + INSIDE_NAME, rgba
+
+
+def fills(layers):
+    """Indexes of the filled layers at the bottom of the stack: the background and the areas inside the design.
+    All the others are outlines."""
+    out = set()
+    for i, (name, _) in enumerate(layers):
+        if name != BACKGROUND_NAME and not name.endswith(INSIDE_NAME):
+            break
+        out.add(i)
+    return out
+
+
+def _name_layers(found, analysis, convert=None):
     named = analysis["layers"]
     targets = _lab([l["fill_color"] for l in named]) if named else np.zeros((0, 3), np.float32)
     out, seen = [], set()
@@ -386,15 +461,16 @@ def colour_outlines(photo, outline, analysis):
         while name.lower() in seen:                                    # layer names must be different
             name, n = f"{base} {n}", n + 1
         seen.add(name.lower())
-        out.append((name, cv2.cvtColor(rgba, cv2.COLOR_BGRA2RGBA)))
+        out.append((name, rgba if convert is None else cv2.cvtColor(rgba, convert)))
     return out
 
 
 def generate_all(image, plan):
-    """Steps 2 and 3. A colour design: ONE image call traces it as black outlines, and colour_outlines colours
-    every closed shape from the photo, one layer per colour. A line design: one image call traces its lines.
-    Returns {"layers": [(name, rgba)], "copy": rgba (the AI's own picture), "meta", "prompt"}; a symmetric
-    design gives the left half (mirrored in step 4). Raises PipelineError."""
+    """Steps 2 and 3. A colour design: region_outlines, from the photo itself; or, with AI_LAYERS_METHOD=ai, ONE image
+    call traces it as black outlines and colour_outlines colours every closed shape from the photo. A line design: one
+    image call traces its lines. Returns {"layers": [(name, rgba)], "copy": rgba (the outlines as one picture), "meta"
+    (None: nothing was paid), "prompt", "found": % of the photo's visible edges that were found, or None}; a
+    symmetric design gives the left half (mirrored in step 4). Raises PipelineError."""
     full_w, full_h = canvas_size(image)
     if plan["mirror"]:
         image = image[:, : max(1, image.shape[1] // 2)]               # the left half is what gets drawn
@@ -403,7 +479,17 @@ def generate_all(image, plan):
         size = (full_w, full_h)
     if plan["image_type"] != "color":                                # line art: the AI traces the lines
         rgba, meta, prompt = generate_layer(image, plan["layers"][0], plan, size)
-        return {"layers": [(plan["layers"][0]["name"], rgba)], "copy": rgba, "meta": meta, "prompt": prompt}
+        return {"layers": [(plan["layers"][0]["name"], rgba)], "copy": rgba, "meta": meta, "prompt": prompt,
+                "found": None}
+    if not uses_ai_picture(plan):
+        layers, info = region_outlines(cv2.resize(image, size, interpolation=cv2.INTER_CUBIC), plan)
+        if not layers:
+            raise PipelineError("No colour shapes were found in this design. Try a clearer picture.")
+        copy = np.zeros((size[1], size[0], 4), np.uint8)               # all the outlines in black
+        copy[..., 3] = np.max([rgba[..., 3] for _, rgba in layers], axis=0)
+        if info["inside"] is not None:
+            layers.insert(0, inside_layer(info["inside"], plan))       # under the outlines
+        return {"layers": layers, "copy": copy, "meta": None, "prompt": None, "found": info["found"]}
     prompt = outline_prompt(plan, plan["machine"])
     try:
         raw, meta = perfect._edit(image, prompt, plan["model"], {"quality": LAYER_QUALITY, "output_format": "png"})
@@ -418,7 +504,7 @@ def generate_all(image, plan):
     if not layers:
         raise PipelineError("No closed colour shapes were found in the AI's outline. Please try again.")
     copy = np.dstack([outline, np.full(outline.shape[:2], 255, np.uint8)])
-    return {"layers": layers, "copy": copy, "meta": meta, "prompt": prompt}
+    return {"layers": layers, "copy": copy, "meta": meta, "prompt": prompt, "found": None}
 
 
 def background_layer(analysis, size):
@@ -437,18 +523,26 @@ def _full_width(rgba, mirror):
     return np.concatenate([rgba, rgba[:, ::-1]], axis=1) if mirror else rgba
 
 
-def composite(layers, mirror, hidden=()):
-    """White page with the layers stacked in order (bottom to top); layers whose index is in `hidden` are left out."""
+def composite(layers, mirror, hidden=(), transparent=False):
+    """White page with the layers stacked in order (bottom to top); layers whose index is in `hidden` are left out.
+    transparent: no page, RGBA. For the screen, where a checkerboard behind it makes white areas visible."""
     pages = [_full_width(rgba, mirror) for _, rgba in layers]
     if not pages:
         return None
     h, w = pages[0].shape[:2]
-    out = np.full((h, w, 3), 255, np.float32)
+    out = np.full((h, w, 3), 0 if transparent else 255, np.float32)
+    cover = np.zeros((h, w, 1), np.float32)
     for i, page in enumerate(pages):
         if i in hidden:
             continue
-        a = page[..., 3:4].astype(np.float32) / 255
-        out = out * (1 - a) + page[..., :3].astype(np.float32) * a
+        on = page[..., 3] > 0                       # only the pixels this layer has: outlines are a small part
+        px = page[on].astype(np.float32)
+        a = px[:, 3:] / 255
+        out[on] = out[on] * (1 - a) + px[:, :3] * a
+        if transparent:
+            cover[on] = cover[on] * (1 - a) + a
+    if transparent:
+        out = np.dstack([out / np.maximum(cover, 1e-6), cover * 255])
     return (out + 0.5).astype(np.uint8)
 
 

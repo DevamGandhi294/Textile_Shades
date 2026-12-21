@@ -9,20 +9,35 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+const KEEP_AS_IS = ["image/png", "image/jpeg", "image/webp"];
+const KEEP_MAX_BYTES = 14 * 1024 * 1024; // the backend takes 20 MB (MAX_IMAGE_MB)
+
+function readDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result as string);
+    r.onerror = () => reject(new Error("Could not read this image."));
+    r.readAsDataURL(file);
+  });
+}
+
 /**
- * A copy of the raw photo small enough to keep with the design (max 2400 px, the backend's
- * working size, so uploading this copy again gives the same result).
+ * The raw photo to keep with the design: the original file itself. Compressing it again blurs pale edges (a white
+ * flower on cream), and the colour layers then miss them. Only a very big or unusual file becomes a smaller copy
+ * (max 2400 px, the backend's working size).
  */
 export async function storableCopy(file: File, maxSide = 2400): Promise<{ url: string; width: number; height: number }> {
   const src = URL.createObjectURL(file);
   try {
     const img = await loadImage(src);
+    if (KEEP_AS_IS.includes(file.type) && file.size <= KEEP_MAX_BYTES)
+      return { url: await readDataUrl(file), width: img.naturalWidth, height: img.naturalHeight };
     const f = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
     const canvas = document.createElement("canvas");
     canvas.width = Math.round(img.naturalWidth * f);
     canvas.height = Math.round(img.naturalHeight * f);
     canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
-    return { url: canvas.toDataURL("image/jpeg", 0.9), width: img.naturalWidth, height: img.naturalHeight };
+    return { url: canvas.toDataURL("image/jpeg", 0.97), width: img.naturalWidth, height: img.naturalHeight };
   } finally {
     URL.revokeObjectURL(src);
   }

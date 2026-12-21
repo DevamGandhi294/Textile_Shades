@@ -1,31 +1,32 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Check, ImagePlus, Loader2, Pencil } from "lucide-react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { errorText } from "@/lib/api/client";
 import { billingApi, chatsApi, designsApi, type NewVersion } from "@/lib/api/data";
-import { DEFAULT_SETTINGS, outlineApi, type EditedPicture, type OutlineSettings } from "@/lib/api/outline";
+import { type AiLayer, DEFAULT_SETTINGS, outlineApi, type EditedPicture, type OutlineSettings } from "@/lib/api/outline";
 import { CREDIT_COST, type Design, type DesignVersion } from "@/lib/api/types";
 import { storableCopy } from "@/lib/image";
 import { useBusy, useJobs } from "@/lib/jobs";
-import { takePendingUpload } from "@/lib/pending-upload";
-import { useDesign, useDesignChats, useHealth, useParty, useRefreshAll } from "@/lib/queries";
+import { setPendingUpload, takePendingUpload } from "@/lib/pending-upload";
+import { keys, type KeptLayers, useDesign, useDesignChats, useHealth, useParty, useRefreshAll } from "@/lib/queries";
 import { cn, shortDate, sizeLabel } from "@/lib/utils";
 import { DownloadMenu } from "../download-menu";
 import { ImageCompare } from "../image-compare";
-import { Button, ErrorBox, Input, Select, Skeleton, Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/primitives";
+import { WorkspaceSkeleton } from "../skeletons";
+import { Button, ErrorBox, Input, Select, Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/primitives";
 import { AiLayersPanel } from "./ai-layers-panel";
 import { ChatPanel } from "./chat-panel";
-import { LayersPanel } from "./layers-panel";
 import { DEFAULT_PENDING, SettingsPanel, type PendingSettings } from "./settings-panel";
 import { useOutlineSession } from "./use-outline-session";
 
 const IMAGE_TYPES = ".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff";
 // what is shown next to the raw photo (Before / After is the only full-width view)
-type View = "scan" | "compare" | "result" | "check" | "layers" | "aidrawing" | "aiborders" | "ailayers";
+type View = "scan" | "compare" | "result" | "check" | "aidrawing" | "aiborders" | "ailayers";
 
 function baseVersion(kind: DesignVersion["kind"]): NewVersion {
   return {
@@ -57,6 +58,7 @@ function settingsOf(d: Design | undefined): { s: OutlineSettings; p: PendingSett
 /** Screen 1: chat on the left, raw and outline in the middle, settings on the right. */
 export function Workspace({ designId }: { designId: string }) {
   const params = useSearchParams();
+  const router = useRouter();
   const design = useDesign(designId);
   const party = useParty(design.data?.party_id);
   const chats = useDesignChats(designId);
@@ -79,22 +81,33 @@ export function Workspace({ designId }: { designId: string }) {
   const [busy, setBusy] = useBusy(designId, design.data?.name ?? "Design", href);
   const [view, setView] = useState<View>("result");
   const [shownId, setShownId] = useState<string | null>(null);
-  const [layerImg, setLayerImg] = useState<string | null>(null);
-  const [aiImg, setAiImg] = useState<string | null>(null); // AI layers preview (Python's layers)
-  const [aiDrawing, setAiDrawing] = useState<string | null>(null); // the AI's clean flat-colour copy
-  const [aiBorders, setAiBorders] = useState<string | null>(null); // all the border layers in one picture
+  const qc = useQueryClient();
+  const [kept] = useState(() => qc.getQueryData<KeptLayers>(keys.keptLayers(designId))); // shown before: no loading again
+  const [aiLayers, setAiLayers] = useState<AiLayer[] | null>(kept?.state.layers ?? null); // every AI layer with its own picture, stacked here
+  const [aiReady, setAiReady] = useState(false); // the layers made before were looked for (found or not)
+  const [aiHidden, setAiHidden] = useState<number[]>(kept?.hidden ?? []); // ids of the layers that are switched off
+  const [aiDrawing, setAiDrawing] = useState<string | null>(kept?.state.drawing ?? null); // the AI's clean flat-colour copy
   const aiJob = useJobs()[`${designId}:ai`]?.what; // the AI is scanning or drawing: scanner over the photo
   const aiBusy = aiJob === "analyse" || aiJob === "make";
   const [scanFlash, setScanFlash] = useState(false); // a short scan when the AI layers tab is opened
   const [chatId, setChatId] = useState<string | null>(params.get("chat"));
-  const [panel, setPanel] = useState<"settings" | "layers" | "ailayers">("settings");
+  const [panel, setPanel] = useState<"settings" | "ailayers">("settings");
   const [mobilePane, setMobilePane] = useState<"chat" | "image" | "settings">("image");
   const fileRef = useRef<HTMLInputElement>(null);
+  const [creating, setCreating] = useState(false); // a new design is being made for the chosen photo
 
   // pick the latest chat once they load (unless one was asked for)
   useEffect(() => {
     if (!chatId && chats.data?.length && !params.get("new")) setChatId(chats.data.at(-1)!.id);
   }, [chats.data]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // the Workspace link in the menu opens this design again
+  const loaded = !!design.data;
+  const failed = !!design.error;
+  useEffect(() => {
+    if (failed) qc.removeQueries({ queryKey: keys.lastDesign });
+    else if (loaded) qc.setQueryData(keys.lastDesign, designId);
+  }, [qc, designId, loaded, failed]);
 
   const d = design.data;
   const versions = d?.versions ?? [];
@@ -106,6 +119,10 @@ export function Workspace({ designId }: { designId: string }) {
   // only results made from the current raw image: an older (or demo) version must not sit next to a new photo
   const current = results.find((v) => v.id === d?.current_version_id) ?? null;
   const shown = results.find((v) => v.id === shownId) ?? current ?? results.at(-1) ?? null;
+
+  const savedLayersId = [...results].reverse().find((v) => v.layer_count)?.id ?? null; // newest version with layers
+  // a design opened again: until its layers are here only the original photo is shown, then everything at once
+  const aiLoading = !!savedLayersId && !aiLayers && !aiReady && !aiBusy;
 
   const nextLabel = (kind: "outline" | "ai") => {
     const n = versions.filter((v) => v.kind === kind).length + 1;
@@ -152,9 +169,9 @@ export function Workspace({ designId }: { designId: string }) {
               height_px: r.info.height,
             }, false)
           : null;
-        setAiImg(null);
+        setAiLayers(null);
+        setAiHidden([]);
         setAiDrawing(null);
-        setAiBorders(null);
         const outlineNo = versions.filter((v) => v.kind === "outline").length + 1;
         const lines = r.previews.final ?? r.previews.clean;
         if (!lines) {
@@ -162,7 +179,7 @@ export function Workspace({ designId }: { designId: string }) {
           setApplied("");
           setShownId(null);
           setView("result");
-          toast.success("Photo is ready. Use Generate or AI layers, or press Apply settings for a free outline.");
+          toast.success("Photo is ready. Use Generate or Colour layers, or press Apply settings for a free outline.");
           refresh();
           return;
         }
@@ -205,6 +222,23 @@ export function Workspace({ designId }: { designId: string }) {
     const f = takePendingUpload(d.id);
     if (f) upload(f);
   }, [d?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** "Upload raw image" at the top: a design that already has a photo is kept, the new photo gets its own design. */
+  async function uploadFromHeader(file: File) {
+    if (!raw) return upload(file);
+    setCreating(true);
+    try {
+      const used = (await designsApi.list()).map((x) => Number(/^design (\d+)$/i.exec(x.name.trim())?.[1] ?? 0));
+      const made = await designsApi.create({ party_id: d?.party_id ?? null, name: `Design ${Math.max(0, ...used) + 1}` });
+      setPendingUpload(made.id, file);
+      refresh();
+      router.push(`/workspace/${made.id}`);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setCreating(false);
+    }
+  }
 
   // ------------------------------------------------------------------ apply settings (free)
 
@@ -337,7 +371,7 @@ export function Workspace({ designId }: { designId: string }) {
 
   /** Remove watermark and text (paid): the AI changes nothing else. */
   async function removeWatermark() {
-    if (!shown) return toast.error("Make a result first: Generate, AI layers or Apply settings.");
+    if (!shown) return toast.error("Make a result first: Generate, Colour layers or Apply settings.");
     setBusy("watermark");
     let reservation: Awaited<ReturnType<typeof billingApi.reserve>> | null = null;
     try {
@@ -356,7 +390,7 @@ export function Workspace({ designId }: { designId: string }) {
 
   /** Free edits in Python: flips and mirror, or a new size with the motif repeated. */
   async function editResult(kind: "flip" | "size") {
-    if (!shown) return toast.error("Make a result first: Generate, AI layers or Apply settings.");
+    if (!shown) return toast.error("Make a result first: Generate, Colour layers or Apply settings.");
     setBusy(kind === "flip" ? "edit-flip" : "edit-size");
     try {
       if (kind === "flip") {
@@ -398,13 +432,12 @@ export function Workspace({ designId }: { designId: string }) {
 
   // ------------------------------------------------------------------ render
 
-  if (design.isLoading) return <div className="p-6"><Skeleton className="h-[70vh]" /></div>;
+  if (design.isLoading) return <WorkspaceSkeleton />;
   if (design.error) return <div className="p-6"><ErrorBox error={design.error} onRetry={() => design.refetch()} /></div>;
   if (!d) return null;
 
-  const dirty = JSON.stringify(settings) !== applied;
   const offline = health.isError;
-  const noAi = health.data && !health.data.perfect;
+  const noLayers = health.data && !(health.data.layers ?? health.data.perfect); // colour layers work without an OpenAI key
 
   return (
     <div className="flex h-[calc(100vh-48px)] flex-col lg:h-screen">
@@ -431,11 +464,11 @@ export function Workspace({ designId }: { designId: string }) {
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
-              if (f) upload(f);
+              if (f) uploadFromHeader(f);
               e.target.value = "";
             }}
           />
-          <Button onClick={() => fileRef.current?.click()} loading={busy === "upload"}>
+          <Button onClick={() => fileRef.current?.click()} loading={creating || busy === "upload"}>
             <ImagePlus className="h-4 w-4" /> Upload raw image
           </Button>
           <DownloadMenu
@@ -445,8 +478,7 @@ export function Workspace({ designId }: { designId: string }) {
             designId={d.id}
             formats={session.result?.previews.final ? session.result.formats : undefined /* lines are made when a file needs them */}
             hasPerfect={results.some((v) => v.kind === "ai")}
-            hasLayers={!!layerImg}
-            hasAiLayers={!!aiImg}
+            hasAiLayers={!!aiLayers}
             layersVersionId={shown?.layer_count ? shown.id : null}
             fallbackImage={shown?.image_url}
             fallbackName={d.name}
@@ -454,12 +486,10 @@ export function Workspace({ designId }: { designId: string }) {
         </div>
       </header>
 
-      {(offline || noAi) && (
+      {offline && (
         <div className="flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-warn">
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          {offline
-            ? "The image server is not reachable. Start backend/api.py (and check BACKEND_URL) to upload, apply settings or generate."
-            : "The image server has no OpenAI key, so Generate will not work. Settings, layers and exports still work."}
+          The image server is not reachable. Start backend/api.py (and check BACKEND_URL) to upload, apply settings or generate.
         </div>
       )}
 
@@ -497,18 +527,26 @@ export function Workspace({ designId }: { designId: string }) {
           ) : (
             <div className="flex flex-1 flex-col p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <Tabs value={view} onValueChange={(v) => setView(v as View)} className="min-w-0 max-w-full overflow-x-auto">
+                {aiLoading && (
+                  <p className="flex h-9 items-center gap-2 text-sm text-muted">
+                    <Loader2 className="h-4 w-4 animate-spin text-accent" /> Loading your design…
+                  </p>
+                )}
+                <Tabs
+                  value={view}
+                  onValueChange={(v) => setView(v as View)}
+                  className={cn("min-w-0 max-w-full overflow-x-auto", aiLoading && "hidden")}
+                >
                   <TabsList className="border-b-0">
                     <TabsTrigger value="result">Result</TabsTrigger>
                     <TabsTrigger value="scan" disabled={!scan}>Scanned</TabsTrigger>
                     {aiDrawing && <TabsTrigger value="aidrawing">AI outline</TabsTrigger>}
-                    {aiBorders && <TabsTrigger value="aiborders">Borders</TabsTrigger>}
+                    {aiLayers && <TabsTrigger value="aiborders">Borders</TabsTrigger>}
                     <TabsTrigger value="ailayers">All layers</TabsTrigger>
-                    {layerImg && <TabsTrigger value="layers">Colour layers</TabsTrigger>}
                     {session.result?.previews.check && <TabsTrigger value="check">Check gaps</TabsTrigger>}
                   </TabsList>
                 </Tabs>
-                {results.length > 0 && (
+                {results.length > 0 && !aiLoading && (
                   <div className="flex items-center gap-2">
                     <Select
                       value={shown?.id ?? ""}
@@ -552,29 +590,34 @@ export function Workspace({ designId }: { designId: string }) {
                     </span>
                   </div>
                 )}
-                {view !== "compare" && (
+                {aiLoading && (
+                  <div className="grid flex-1 gap-3 md:grid-cols-2">
+                    <Pane src={raw.image_url} caption={rawCaption(raw)} />
+                    <Pane loading caption="Loading the saved result and its layers" />
+                  </div>
+                )}
+                {!aiLoading && view !== "compare" && (
                   <div className="grid flex-1 gap-3 md:grid-cols-2">
                     <Pane src={raw.image_url} caption={rawCaption(raw)} scanning={!!aiBusy || scanFlash} />
                     {view === "result" && (
-                      <Pane src={shown?.image_url ?? null} caption={shown ? resultCaption(shown) : "No result yet: use Generate, AI layers or Apply settings"} checker />
+                      <Pane src={shown?.image_url ?? null} caption={shown ? resultCaption(shown) : "No result yet: use Generate, Colour layers or Apply settings"} checker />
                     )}
                     {view === "scan" && <Pane src={scan?.image_url ?? null} caption="Scanned · page flattened, shadow and grain removed" />}
                     {view === "check" && (
                       <Pane src={session.result?.previews.check ?? null} caption={`Loose line ends are marked · ${session.result?.info.loose_ends ?? 0} loose ends`} />
                     )}
-                    {view === "layers" && <Pane src={layerImg} caption="Colour layers preview" checker />}
                     {view === "aidrawing" && (
-                      <Pane src={aiDrawing} caption="AI outline · the design traced by ChatGPT as black lines; every shape takes its colour from your photo" />
+                      <Pane src={aiDrawing} caption="AI outline · every shape of the design as black lines; each one takes its colour from your photo" />
                     )}
                     {view === "aiborders" && (
-                      <Pane src={aiBorders} caption="Borders · every colour area with a thin closed border in its own colour, all layers together" />
+                      <Pane stack={aiLayers?.filter((l) => l.id !== 0)} hidden={aiHidden} caption="Borders · every colour area with a thin closed border in its own colour; the checkerboard is only on screen" checker />
                     )}
                     {view === "ailayers" && (
-                      <Pane src={aiImg} caption={aiImg ? "AI layers · outlines only, one colour per layer" : "No AI layers yet: open AI layers on the right"} />
+                      <Pane stack={aiLayers} hidden={aiHidden} caption={aiLayers ? "Colour layers · outlines only, one colour per layer" : "No colour layers yet: open Colour layers on the right"} checker />
                     )}
                   </div>
                 )}
-                {view === "compare" && shown && (
+                {!aiLoading && view === "compare" && shown && (
                   <div className="flex flex-1 flex-col">
                     <ImageCompare before={raw.image_url} after={shown.image_url} beforeLabel="Raw" afterLabel={shown.label} className="min-h-[320px] flex-1" />
                     <p className="mt-2 text-xs text-muted">Drag to compare. {resultCaption(shown)}</p>
@@ -593,12 +636,10 @@ export function Workspace({ designId }: { designId: string }) {
                 setScanFlash(true);
                 setTimeout(() => setScanFlash(false), 2400);
               }
-              else if (v === "layers" && layerImg) setView("layers");
             }} className="flex min-h-0 flex-1 flex-col">
             <TabsList className="px-2">
               <TabsTrigger value="settings">Settings</TabsTrigger>
-              <TabsTrigger value="layers">Colour layers</TabsTrigger>
-              <TabsTrigger value="ailayers">AI layers</TabsTrigger>
+              <TabsTrigger value="ailayers">Colour layers</TabsTrigger>
             </TabsList>
             <TabsContent value="settings" className="min-h-0 flex-1">
               <SettingsPanel
@@ -609,7 +650,6 @@ export function Workspace({ designId }: { designId: string }) {
                 onPendingChange={setPending}
                 onApply={apply}
                 applying={busy === "apply"}
-                dirty={dirty}
                 onPaidAction={removeWatermark}
                 paidBusy={busy === "watermark" ? "watermark" : null}
                 onEdit={editResult}
@@ -617,39 +657,35 @@ export function Workspace({ designId }: { designId: string }) {
                 hasResult={!!shown}
               />
             </TabsContent>
-            <TabsContent value="layers" className="min-h-0 flex-1">
-              <LayersPanel
-                withSession={session.withSession}
-                sid={session.sid}
-                lineColor={settings.color}
-                onLineColor={(c) => setSettings({ ...settings, color: c })}
-                onPreview={(img) => {
-                  setLayerImg(img);
-                  if (img) setView("layers");
-                }}
-              />
-            </TabsContent>
-            <TabsContent value="ailayers" className="min-h-0 flex-1">
+            {/* always mounted: the layers made before are loaded when the design is opened, not when this tab is */}
+            <TabsContent value="ailayers" forceMount className="min-h-0 flex-1 data-[state=inactive]:hidden">
               <AiLayersPanel
+                designId={d.id}
                 job={{ key: `${d.id}:ai`, title: d.name, href }}
                 withSession={session.withSession}
                 sid={session.sid}
-                disabled={!raw || offline || !!noAi}
-                reserve={(count) => billingApi.reserve("layer_hd", count, "AI layers", party.data?.name ?? null, d.name)}
-                onPreview={(img, copy, borders, jump) => {
-                  setAiImg(img);
+                savedVersionId={savedLayersId}
+                loading={aiLoading}
+                onLoaded={() => setAiReady(true)}
+                disabled={!raw || offline || !!noLayers}
+                reserve={(count) => billingApi.reserve("layer_hd", count, "Colour layers", party.data?.name ?? null, d.name)}
+                onToggle={() => {
+                  // hiding a colour must be visible: open a picture that is made of the layers
+                  if (view !== "aiborders" && view !== "ailayers") setView("aiborders");
+                }}
+                hidden={aiHidden}
+                setHidden={setAiHidden}
+                onPreview={(layers, copy, jump) => {
+                  setAiLayers(layers);
                   setAiDrawing(copy);
-                  setAiBorders(borders);
-                  if (!jump) return; // hiding or showing a layer keeps the tab that is open
-                  if (borders) setView("aiborders");
-                  else if (img) setView("ailayers");
+                  if (jump && layers) setView("aiborders");
                 }}
                 onMade={async (s, cost) => {
                   // saved like every AI result: it shows in Designs and in the version list here
                   const result = s.borders ?? s.image;
                   if (!result) return;
                   try {
-                    const n = versions.filter((v) => v.label.startsWith("AI layers")).length + 1;
+                    const n = versions.filter((v) => /^(AI|Colour) layers/.test(v.label)).length + 1;
                     const size = { width_px: session.result?.info.width ?? null, height_px: session.result?.info.height ?? null };
                     // 1. the AI outline (what was paid for), 2. the borders drawn from it, with every layer saved
                     const drawing = s.drawing
@@ -665,7 +701,7 @@ export function Workspace({ designId }: { designId: string }) {
                     const v = await addResultVersion({
                       kind: "ai",
                       image_url: result,
-                      label: n === 1 ? "AI layers" : `AI layers ${n}`,
+                      label: n === 1 ? "Colour layers" : `Colour layers ${n}`,
                       note: [`${s.layers?.length ?? 0} layers`, s.plan?.machine, s.plan?.model].filter(Boolean).join(" · "),
                       ...size,
                       credits: drawing ? 0 : cost,
@@ -675,7 +711,7 @@ export function Workspace({ designId }: { designId: string }) {
                     if (session.sid) await outlineApi.aiSave(session.sid, v.id); // every layer, for the PSD later
                     refresh();
                   } catch (e) {
-                    toast.error(`The AI layers were made but could not be saved to the design: ${errorText(e)}`);
+                    toast.error(`The colour layers were made but could not be saved to the design: ${errorText(e)}`);
                   }
                 }}
               />
@@ -692,6 +728,7 @@ function rawCaption(v: DesignVersion) {
 }
 
 function resultCaption(v: DesignVersion) {
+  if (v.layer_count) return `${v.layer_count} layers`;
   return [
     v.label,
     sizeLabel(v.width_mm, v.height_mm),
@@ -718,25 +755,49 @@ function changeNote(before: OutlineSettings, after: OutlineSettings): string | n
   return s[0]!.toUpperCase() + s.slice(1);
 }
 
-function Pane({ src, caption, checker, scanning }: { src: string | null; caption: string; checker?: boolean; scanning?: boolean }) {
+function Pane({
+  src = null,
+  stack,
+  hidden = [],
+  caption,
+  checker,
+  scanning,
+  loading,
+}: {
+  src?: string | null;
+  /** Instead of src: layers laid on each other, bottom first. The ones in `hidden` stay loaded, so they come back at once. */
+  stack?: AiLayer[] | null;
+  hidden?: number[];
+  caption: string;
+  checker?: boolean;
+  scanning?: boolean;
+  loading?: boolean;
+}) {
   return (
     <figure className="flex min-h-[280px] flex-1 flex-col">
       <div className={cn("relative flex-1 overflow-hidden rounded-xl border border-line", checker ? "checker" : "bg-white")}>
-        {src ? (
+        {stack?.length ? (
+          stack.map((l) => (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              key={l.id}
+              src={l.picture}
+              alt={l.name}
+              className={cn("absolute inset-0 h-full w-full object-contain p-2", hidden.includes(l.id) && "invisible")}
+            />
+          ))
+        ) : src ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img src={src} alt={caption} className="absolute inset-0 h-full w-full object-contain p-2" />
         ) : (
-          <div className="grid h-full place-items-center text-sm text-muted">Nothing here yet</div>
+          <div className="grid h-full place-items-center text-sm text-muted">
+            {loading ? <Loader2 className="h-8 w-8 animate-spin text-accent" aria-label="Loading" /> : "Nothing here yet"}
+          </div>
         )}
         {scanning && (
           <div className="pointer-events-none absolute inset-0" aria-hidden>
-            {/* what the glass has passed over is shown "read": the same photo in crisp grey lines on a fine grid */}
-            {src && (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={src} alt="" className="scan-reveal absolute inset-0 h-full w-full object-contain p-2" />
-            )}
-            <div className="scan-grid absolute inset-0" />
-            <div className="scan-line absolute inset-x-0" />
+            <div className="scan-haze absolute inset-0" />
+            <div className="scan-glow absolute inset-x-0" />
           </div>
         )}
       </div>

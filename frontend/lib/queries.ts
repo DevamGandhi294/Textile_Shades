@@ -4,7 +4,7 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { authApi, billingApi, chatsApi, designsApi, partiesApi } from "./api/data";
-import { outlineApi } from "./api/outline";
+import { outlineApi, type AiLayersState } from "./api/outline";
 
 export const keys = {
   me: ["me"] as const,
@@ -22,6 +22,18 @@ export const keys = {
   members: ["members"] as const,
   plans: ["plans"] as const,
   health: ["health"] as const,
+  // not fetched by a query, only kept here so they outlive the page (and are cleared at logout like the rest)
+  keptLayers: (designId: string) => ["kept-layers", designId] as const,
+  lastDesign: ["last-design"] as const,
+};
+
+/** The AI layers of a design as last shown, so opening the design again does not load them again. */
+export type KeptLayers = {
+  /** The saved version and the image session they were read from: when these change they are loaded again. */
+  savedId: string | null;
+  sid: string | null;
+  state: AiLayersState;
+  hidden: number[];
 };
 
 export const useMe = () => useQuery({ queryKey: keys.me, queryFn: authApi.me, staleTime: Infinity });
@@ -65,6 +77,6 @@ export function useRefreshAll() {
   const qc = useQueryClient();
   return () =>
     qc.invalidateQueries({
-      predicate: (q) => !["me", "plans", "health"].includes(q.queryKey[0] as string),
+      predicate: (q) => !["me", "plans", "health", "kept-layers", "last-design"].includes(q.queryKey[0] as string),
     });
 }

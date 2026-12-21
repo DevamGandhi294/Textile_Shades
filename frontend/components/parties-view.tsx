@@ -14,13 +14,13 @@ import { ChatListItem } from "./chat-list";
 import { DesignCard, Thumb, rawOf } from "./design-card";
 import { NewDesignDialog } from "./new-design-dialog";
 import { PartyDialog, softwareLabel } from "./party-dialog";
+import { DesignCardsSkeleton, PartyProfileSkeleton, RowsSkeleton } from "./skeletons";
 import {
   Badge,
   Button,
   Empty,
   ErrorBox,
   Input,
-  Skeleton,
   Tabs,
   TabsContent,
   TabsList,
@@ -60,11 +60,7 @@ export function PartiesView({ partyId }: { partyId?: string }) {
         </div>
         <div className="max-h-[50vh] overflow-y-auto lg:max-h-[calc(100vh-170px)]">
           {list.isLoading && (
-            <div className="space-y-2 px-4">
-              {[0, 1, 2].map((i) => (
-                <Skeleton key={i} className="h-14" />
-              ))}
-            </div>
+            <RowsSkeleton />
           )}
           {list.error && (
             <div className="px-4">
@@ -105,7 +101,9 @@ export function PartiesView({ partyId }: { partyId?: string }) {
         {selectedId ? (
           <PartyProfile partyId={selectedId} />
         ) : (
-          !list.isLoading && (
+          list.isLoading ? (
+            <PartyProfileSkeleton />
+          ) : (
             <div className="p-6">
               <Empty
                 title="Add your first party"
@@ -170,7 +168,7 @@ function PartyProfile({ partyId }: { partyId: string }) {
     onError: (e) => toast.error(e.message),
   });
 
-  if (party.isLoading) return <div className="p-6"><Skeleton className="h-40" /></div>;
+  if (party.isLoading) return <PartyProfileSkeleton />;
   if (party.error) return <div className="p-6"><ErrorBox error={party.error} onRetry={() => party.refetch()} /></div>;
   const p = party.data!;
   const raws = (designs.data ?? []).map((d) => ({ d, raw: rawOf(d) })).filter((x) => x.raw);
@@ -230,7 +228,7 @@ function PartyProfile({ partyId }: { partyId: string }) {
 
         <TabsContent value="designs" className="pt-5">
           {designs.isLoading ? (
-            <Grid>{[0, 1, 2].map((i) => <Skeleton key={i} className="h-56" />)}</Grid>
+            <Grid><DesignCardsSkeleton count={3} /></Grid>
           ) : designs.data?.length ? (
             <Grid>
               {designs.data.map((d) => (
@@ -261,9 +259,7 @@ function PartyProfile({ partyId }: { partyId: string }) {
           </p>
           <div className="divide-y divide-line overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
             {chats.isLoading && (
-              <div className="space-y-2 p-3">
-                {[0, 1, 2].map((i) => <Skeleton key={i} className="h-14" />)}
-              </div>
+              <RowsSkeleton count={3} lines={2} />
             )}
             {chats.data?.map((c) => <ChatListItem key={c.id} chat={c} href={`/chats?party=${p.id}&chat=${c.id}`} />)}
             {chats.data?.length === 0 && <p className="p-4 text-sm text-muted">No chats yet.</p>}

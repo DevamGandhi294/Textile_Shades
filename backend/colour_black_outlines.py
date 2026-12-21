@@ -113,6 +113,8 @@ def shapes_and_colours(lines, photo_lab, width, background=None):
             if use.sum() < 6:
                 continue
         px = photo_lab[y0:y1, x0:x1][use]
+        if not len(px):
+            continue                                               # no colour to read here: not a shape
         px = px[px[:, 0] > 22] if (px[:, 0] > 22).sum() >= 0.25 * len(px) else px   # skip black printed lines
         q = np.round(px / np.float32([8, 5, 5])).astype(np.int32)  # most common colour (hue matters most)
         _, inv, cnt = np.unique(q, axis=0, return_inverse=True, return_counts=True)

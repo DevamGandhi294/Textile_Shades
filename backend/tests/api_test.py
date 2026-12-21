@@ -6,6 +6,7 @@
 """
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def _no_network(*a, **k):
 
 
 perfect.httpx.post = _no_network
-api.USAGE_LOG = ROOT / "outputs" / "api_test_usage.jsonl"     # keep the real cost log clean
+api.USAGE_LOG = ROOT / "outputs" / f"api_test_usage_{os.getpid()}.jsonl"   # keep the real cost log clean
 api.LINES_ON_UPLOAD = True                                     # most tests check the local results of the upload
 
 SAMPLE = ROOT / "samples" / "06_kurta_web_image.jpg"
@@ -654,6 +655,18 @@ def with_openai(answer, fn, fail=False):
             os.environ.pop(var, None)
 
 
+def with_ai_tracing(fn):
+    """The older method for colour designs (AI_LAYERS_METHOD=ai): one image call traces the design."""
+    def run():
+        before, layer_pipeline.METHOD = layer_pipeline.METHOD, "ai"
+        try:
+            fn()
+        finally:
+            layer_pipeline.METHOD = before
+    run.__name__ = fn.__name__
+    return run
+
+
 def analyse(sid, machine="embroidery"):
     return client.post(f"/api/sessions/{sid}/ai-analyse", json={"machine": machine})
 
@@ -711,8 +724,33 @@ def test_ai_analysis_errors_are_readable():
         r = analyse(new_colour_session())
         assert r.status_code == 502 and "could not find any layers" in r.json()["detail"], r.text
     with_openai(analysis(layers=[]), empty)
-    r = analyse(new_colour_session())                                           # no key: the setup message
+    with_ai_tracing(lambda: no_key_message(new_colour_session()))()               # the older method needs the key
+
+
+def no_key_message(sid):
+    r = analyse(sid)
     assert r.status_code == 502 and "OPENAI_API_KEY" in r.json()["detail"], r.text
+
+
+def test_colour_layers_work_without_an_openai_key():
+    assert client.get("/api/health").json()["layers"] is True and not perfect.available()
+    sid = new_colour_session()
+    r = analyse(sid)                                                          # _no_network: a call would fail
+    assert r.status_code == 200, r.text
+    plan = r.json()["plan"]
+    assert plan["ai_picture"] is False and len(plan["layers"]) >= 4 and api._sessions[sid].chat_calls == 0
+    made = client.post(f"/api/sessions/{sid}/ai-layers")
+    assert made.status_code == 200, made.text
+    assert [x["name"] for x in made.json()["layers"]][1:] == [x["name"] for x in plan["layers"]], "what was promised is made"
+    body, kept = made.json(), ai_layers_of(sid)
+    assert all(re.fullmatch("#[0-9a-f]{6}", x["color"]) for x in body["layers"]), body["layers"]
+    off = client.get(f"/api/sessions/{sid}/ai-layers", params={"hidden": "1"}).json()
+    assert off["borders"] != body["borders"] and off["image"] != body["image"], "a hidden colour leaves BOTH pictures"
+    only = layer_pipeline.composite(kept[2:], False)
+    assert off["borders"] == api._data_url(only), "exactly that layer is gone, every other one stays"
+    assert client.get(f"/api/sessions/{sid}/ai-layers", params={"hidden": ""}).json()["borders"] == body["borders"]
+    assert client.get(f"/api/sessions/{sid}/ai-layers", params={"hidden": "0"}).json()["borders"] == body["borders"]
+    no_key_message(new_session())                                             # a line design still needs the AI
 
 
 def ai_layers_of(sid):
@@ -720,6 +758,7 @@ def ai_layers_of(sid):
     return api._sessions[sid].ai_layers["layers"]
 
 
+@with_ai_tracing
 def test_ai_layers_make_one_clean_copy_and_a_border_layer_per_colour():
     def run(fake):
         sid = new_colour_session()
@@ -756,6 +795,7 @@ def test_ai_layers_make_one_clean_copy_and_a_border_layer_per_colour():
     with_openai(analysis(), run)
 
 
+@with_ai_tracing
 def test_ai_layers_incomplete_design_uses_the_other_model_and_a_line_design_is_traced():
     def run(fake):
         sid = new_colour_session()
@@ -826,6 +866,7 @@ def test_outline_art_keeps_the_exact_colour_of_every_original_line():
         assert np.abs(got - want).max() <= 12, f"line at {(x, y)} should be {want}, got {got}"
 
 
+@with_ai_tracing
 def test_ai_layers_of_a_symmetric_design_are_drawn_whole_never_mirrored():
     def run(fake):
         sid = new_colour_session()
@@ -839,6 +880,7 @@ def test_ai_layers_of_a_symmetric_design_are_drawn_whole_never_mirrored():
     with_openai(analysis(is_symmetric=True, mirror=True), run)
 
 
+@with_ai_tracing
 def test_ai_layers_respect_the_token_and_the_limits():
     def run(fake):
         sid = new_colour_session()
@@ -858,6 +900,7 @@ def test_ai_layers_respect_the_token_and_the_limits():
     with_openai(analysis(), run)
 
 
+@with_ai_tracing
 def test_ai_layers_that_fail_cost_nothing():
     def run(fake):
         sid = new_colour_session()
@@ -868,6 +911,89 @@ def test_ai_layers_that_fail_cost_nothing():
         assert len(api._perfect_times) == 0, "the hourly slot is given back"
         assert client.get(f"/api/sessions/{sid}/download", params={"fmt": "ai-layers-psd"}).status_code == 404
     with_openai(analysis(), run, fail=True)
+
+
+def test_colour_layers_come_from_the_photo_without_an_image_call():
+    def run(fake):
+        sid = new_colour_session()
+        plan = analyse(sid).json()["plan"]
+        assert plan["ai_picture"] is False
+        os.environ["PERFECT_MAX_PER_HOUR"] = "0"                              # the paid hour is full: it does not matter
+        r = client.post(f"/api/sessions/{sid}/ai-layers")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert fake.images == [] and api._perfect_times == type(api._perfect_times)(), "nothing was paid"
+        assert body["runs"]["used"] == 1 and body["found"] > 90, body["found"]
+        assert len({body["image"], body["drawing"], body["borders"]}) == 3
+        names = [x["name"] for x in body["layers"]]
+        assert names[0] == "Background colour" and len(set(names)) == len(names) >= 5, names
+        drawn = [rgba[..., 3] > 127 for _, rgba in ai_layers_of(sid)[1:]]
+        assert all(d.any() for d in drawn) and np.sum(drawn, axis=0).max() == 1, "every pixel is in ONE layer"
+        psd = open_psd(client.get(f"/api/sessions/{sid}/download", params={"fmt": "ai-layers-psd"}).content)
+        assert [x.name for x in psd][2:] == names
+        svg = client.get(f"/api/sessions/{sid}/download", params={"fmt": "ai-layers-svg"})
+        assert svg.status_code == 200 and svg.text.count("<g id=") == len(names)
+    with_openai(analysis(background_color="#f3ead2"), run)
+
+    def line(fake):
+        sid = new_colour_session()
+        assert analyse(sid).json()["plan"]["ai_picture"] is True
+        assert client.post(f"/api/sessions/{sid}/ai-layers").status_code == 200 and len(fake.images) == 1
+    with_openai(analysis(image_type="line"), line)
+
+
+def test_every_hard_case_keeps_each_outline_in_its_own_colour():
+    """tools/make_layer_test.py draws 12 hard cases with a known answer; tools/score_layers.py measures the layers."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import score_layers
+    for name, (outlined, wrong) in zip(score_layers.make_layer_test.CASES, score_layers.score_now()):
+        assert outlined > 80 and wrong < 12, f"{name}: {outlined:.0f}% outlined, {wrong:.0f}% in a wrong colour"
+
+
+def test_a_big_shape_does_not_outline_the_shapes_inside_it():
+    import region_layers
+    photo = np.full((600, 600, 3), 255, np.uint8)
+    photo[60:540, 60:540] = (170, 25, 40)                                     # a big red square ...
+    photo[200:300, 200:300] = (40, 100, 190)                                  # ... with a blue one inside
+    photo[400:460, 400:460] = 255                                             # ... and a hole
+    layers, info = region_layers.colour_layers(photo, np.float32([100, 0, 0]))
+    assert len(layers) == 2 and info["found"] > 95
+    red, blue = layers[0][3][..., 3] > 127, layers[1][3][..., 3] > 127
+    assert not red[190:310, 190:310].any() and blue[190:310, 190:310].any(), "the blue square's line is blue only"
+    assert red[55:70, 300].any() and red[385:475, 430].any(), "red keeps its outer border and the border of its hole"
+    assert not blue[:190].any() and not blue[310:].any()
+
+
+def test_white_inside_the_design_is_a_layer_of_its_own():
+    import base64
+    import cv2
+    import region_layers
+    photo = np.full((600, 600, 3), 255, np.uint8)
+    cv2.ellipse(photo, (300, 300), (220, 180), 0, 0, 360, (0, 0, 0), -1)      # a black oval on white ...
+    cv2.circle(photo, (220, 240), 45, (255, 255, 255), -1)                    # ... with a white circle
+    for x in range(260, 440, 30):
+        cv2.circle(photo, (x, 360), 6, (255, 255, 255), -1)                   # ... and small white dots
+    plan = {"image_type": "color", "mirror": False, "background_color": "#ffffff", "layers": [], "machine": "print"}
+    inside = region_layers.colour_layers(photo, np.float32([100, 0, 0]))[1]["inside"] > 127
+    assert inside[240, 220] and inside[360, 260:440:30].all(), "white in the black oval is kept"
+    assert not inside[5, 5] and not inside[300, 100], "the open background and the black are not in it"
+    made = layer_pipeline.generate_all(photo, plan)
+    stack = [("Background colour", layer_pipeline.background_layer(plan, made["copy"].shape[1::-1]))] + made["layers"]
+    assert stack[1][0] == "White inside the design" and layer_pipeline.fills(stack) == {0, 1}, [n for n, _ in stack]
+    h, w = made["copy"].shape[:2]
+    at = int(h * 240 / 600), int(w * 220 / 600)
+    assert made["copy"][at][3] == 0, "the black outline picture has no fill"
+
+    def seen(url):
+        img = cv2.imdecode(np.frombuffer(base64.b64decode(url.split(",")[1]), np.uint8), cv2.IMREAD_UNCHANGED)
+        return img, img[int(img.shape[0] * 240 / 600), int(img.shape[1] * 220 / 600)].tolist()
+    pics = api._ai_pictures(stack, False)
+    view, px = seen(pics["borders_view"])
+    assert px == [255, 255, 255, 255] and view[3, 3, 3] == 0, "white is solid, the background is see-through"
+    assert seen(pics["image"])[0].shape[2] == 3 and seen(pics["borders"])[0].shape[2] == 3, "what is saved has a page"
+    off = api._ai_pictures(stack, False, {0})
+    assert seen(off["image"])[1] == [255, 255, 255, 255] and seen(off["image"])[0][3, 3, 3] == 0
+    assert seen(api._ai_pictures(stack, False, {0, 1})["image"])[1][3] == 0, "the white layer can be hidden"
 
 
 def test_a_fast_upload_makes_only_the_scan_and_the_lines_when_a_file_needs_them():
@@ -936,7 +1062,10 @@ def test_a_missing_photo_file_is_expired_not_a_server_error():
 
 
 def main():
-    tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]
+    """python tests/api_test.py [part of a name] ...   runs only the tests whose name has one of the parts."""
+    parts = sys.argv[1:]
+    tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)
+             and (not parts or any(p in n for p in parts))]
     failures = 0
     for name, fn in tests:
         try:

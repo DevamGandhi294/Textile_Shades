@@ -9,6 +9,7 @@ import { PageHeader } from "@/components/app-shell";
 import { currentOf, rawOf } from "@/components/design-card";
 import { DownloadMenu } from "@/components/download-menu";
 import { ImageCompare } from "@/components/image-compare";
+import { DesignPageSkeleton } from "@/components/skeletons";
 import { Button, Card, ErrorBox, Skeleton, buttonVariants } from "@/components/ui/primitives";
 import { errorText } from "@/lib/api/client";
 import { designsApi } from "@/lib/api/data";
@@ -26,7 +27,7 @@ export default function DesignPage({ params }: { params: Promise<{ designId: str
   const [picked, setPicked] = useState<string | null>(null);
   const refresh = useRefreshAll();
 
-  if (design.isLoading) return <div className="p-6"><Skeleton className="h-80" /></div>;
+  if (design.isLoading) return <DesignPageSkeleton />;
   if (design.error) return <div className="p-6"><ErrorBox error={design.error} /></div>;
   const d = design.data!;
   const raw = rawOf(d);

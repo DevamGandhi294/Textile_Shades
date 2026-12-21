@@ -5,7 +5,8 @@ import Link from "next/link";
 import { use, useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { currentOf } from "@/components/design-card";
-import { Button, ErrorBox, PendingTag, Skeleton, Slider, Textarea } from "@/components/ui/primitives";
+import { WorkspaceSkeleton } from "@/components/skeletons";
+import { Button, ErrorBox, PendingTag, Slider, Textarea } from "@/components/ui/primitives";
 import { CREDIT_COST } from "@/lib/api/types";
 import { useDesign, useParty } from "@/lib/queries";
 import { cn, uid } from "@/lib/utils";
@@ -197,7 +198,7 @@ export default function AreaSelectorPage({ params }: { params: Promise<{ designI
     );
   }
 
-  if (design.isLoading) return <div className="p-6"><Skeleton className="h-[70vh]" /></div>;
+  if (design.isLoading) return <WorkspaceSkeleton />;
   if (design.error) return <div className="p-6"><ErrorBox error={design.error} /></div>;
   const d = design.data!;
   const paintedCount = areas.filter(painted).length;

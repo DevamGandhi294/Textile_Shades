@@ -85,6 +85,7 @@ export interface Health {
   ai: boolean;
   ai_status: string;
   perfect: boolean;
+  layers?: boolean; // the colour layers can be made (they work without an OpenAI key)
 }
 
 export interface PerfectResult {
@@ -130,6 +131,7 @@ export interface AiPlan {
   layers: { name: string; description: string; border_color: string }[]; // outlines only, in border_color
   machine: Machine;
   model: string; // the image model chosen for this design
+  ai_picture?: boolean; // false: the layers are made from the photo itself, without a paid AI picture
 }
 
 export interface AiLayersState {
@@ -137,9 +139,19 @@ export interface AiLayersState {
   runs: Usage; // how many times the layers were made for this photo
   made: boolean;
   image?: string; // preview of the layers stacked
-  drawing?: string; // the AI's clean flat-colour copy of the design (what the borders are drawn from)
+  drawing?: string; // the outlines of the whole design in black, in one picture
+  found?: number | null; // % of the photo's visible edges that were found; null when it was not measured
   borders?: string; // all the border layers together, in one picture: the result
-  layers?: { id: number; name: string }[];
+  borders_view?: string; // the same for the screen: see-through, with the white areas inside the design
+  version?: string; // read from this saved version (the design was made before), not from the image session
+  layers?: AiLayer[]; // bottom to top; 0 is the background colour
+}
+
+export interface AiLayer {
+  id: number;
+  name: string;
+  color?: string; // what the layer is drawn in
+  picture: string; // this layer alone, see-through: the website stacks them, so hiding one needs no request
 }
 
 /** Free edits of a saved result (Python, no AI). Same fields as TransformIn in backend/api.py. */
@@ -191,8 +203,13 @@ export const outlineApi = {
 
   aiMake: (sid: string) => request<AiLayersState>(`${API_BASE}/sessions/${sid}/ai-layers`, { method: "POST" }),
 
-  aiLayers: (sid: string, hidden: number[] = []) =>
-    request<AiLayersState>(`${API_BASE}/sessions/${sid}/ai-layers?hidden=${hidden.join(",")}`),
+  /** stack: without the pictures of the whole stack (image, borders), which take the server long to make. */
+  aiLayers: (sid: string, stack = false) =>
+    request<AiLayersState>(`${API_BASE}/sessions/${sid}/ai-layers${stack ? "?stack=true" : ""}`),
+
+  /** The layers kept with a saved version: a design opened again shows them without making them again. */
+  savedAiLayers: (versionId: string) =>
+    request<AiLayersState>(`${API_BASE}/versions/${versionId}/ai-layers?stack=true`),
 
   /** Keep every AI layer with a saved design version, so its PSD can be made again after the session ends. */
   aiSave: (sid: string, versionId: string) =>
@@ -208,6 +225,9 @@ export const outlineApi = {
 
   /** The PSD of a saved version's layers (no image session needed). */
   savedLayersPsd: (versionId: string) => saveFile(`${API_BASE}/versions/${versionId}/layers.psd`, "ai_layers.psd"),
+
+  /** The SVG of a saved version's layers (no image session needed). */
+  savedLayersSvg: (versionId: string) => saveFile(`${API_BASE}/versions/${versionId}/layers.svg`, "ai_layers.svg"),
 
   downloadUrl: (sid: string, fmt: ExportFormat) =>
     `${API_BASE}/sessions/${sid}/download?fmt=${encodeURIComponent(fmt)}`,
